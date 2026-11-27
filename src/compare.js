@@ -4,6 +4,7 @@ import Ajv2020 from "ajv/dist/2020.js";
 import * as z from "zod";
 import { createRequire } from "node:module";
 import { visitSchemas } from "./check.js";
+import { analyzeFormats, findSchemaFormats, getFormatInfo } from "./formats.js";
 
 const require = createRequire(import.meta.url);
 
@@ -15,15 +16,7 @@ try {
     // ajv-formats optional peer dependency not installed
 }
 
-export function findSchemaFormats(schema) {
-    const formats = new Set();
-    visitSchemas(schema, (current) => {
-        if (typeof current.format === "string" && current.format.length > 0) {
-            formats.add(current.format);
-        }
-    });
-    return Array.from(formats);
-}
+export { findSchemaFormats };
 
 function createAjv(schema, options = {}) {
     const dialect = schema && typeof schema === "object" ? schema.$schema : "";
@@ -84,14 +77,20 @@ export function classifyMismatch({ schema, input, ajv, zod, unsupportedFeatures 
         const hasAjvFormatError = ajv?.errors?.some((e) => e.keyword === "format");
         const hasZodFormatError = zod?.errors?.some((e) =>
             e.code === "invalid_string" ||
-            /email|uuid|url|datetime|date|time|regex|ip/i.test(e.message || "")
+            /email|uuid|url|datetime|date|time|regex|ip|base64/i.test(e.message || "")
         );
         if (hasAjvFormatError || hasZodFormatError || (ajv?.accepts !== zod?.accepts)) {
             const fmtList = formatsFound.join(", ");
+            const formatDetails = formatsFound
+                .map((f) => {
+                    const info = getFormatInfo(f);
+                    return `${f} (Zod: ${info.zodSupport}, Ajv default: ${info.ajvDefault})`;
+                })
+                .join("; ");
             return {
                 classification: "format-keyword",
                 category: "format-keyword",
-                explanation: `Schema specifies format(s) [${fmtList}]. In Ajv v8, formats are ignored unless 'ajv-formats' is loaded, whereas Zod can enforce semantic formats natively.`
+                explanation: `Schema specifies format(s) [${fmtList}]. In Ajv v8, formats are ignored unless 'ajv-formats' is loaded, whereas Zod can enforce semantic formats natively. Details: ${formatDetails}.`
             };
         }
     }
@@ -251,7 +250,9 @@ export function compareSchema(schema, inputs, options = {}) {
     });
 
     let formatNotices = undefined;
+    let formatAnalysis = undefined;
     if (formatsFound.length > 0) {
+        formatAnalysis = analyzeFormats(schema, { ajvFormatsInstalled: ajvFormatsLoaded });
         formatNotices = {
             formatsFound,
             ajvFormatsLoaded,
@@ -269,6 +270,7 @@ export function compareSchema(schema, inputs, options = {}) {
         results,
         mismatches,
         unsupportedFeatures,
-        formatNotices
+        formatNotices,
+        formatAnalysis
     };
 }

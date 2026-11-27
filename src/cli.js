@@ -1,21 +1,36 @@
 #!/usr/bin/env node
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readFile, writeFile, readdir, stat } from "node:fs/promises";
+import { watch } from "node:fs";
 import { basename, dirname, extname, join, relative, resolve } from "node:path";
 import { checkSchema } from "./check.js";
 import { compareSchema } from "./compare.js";
+import { generateCases } from "./generate.js";
+import { diffSchemas } from "./diff.js";
 
 const usage = `schema-crosscheck — scan and compare JSON Schema validation
 
 Usage:
   schema-crosscheck check <file-or-directory> --target <name> --unsupported <keywords> [options]
   schema-crosscheck compare <schema.json|directory> [cases.json] [options]
+  schema-crosscheck generate <schema.json> [--out <cases.json>] [--count <n>]
+  schema-crosscheck diff <old-schema.json> <new-schema.json> [cases.json] [options]
+
+Commands:
+  check       Scan schemas for keywords not supported by target validator
+  compare     Crosscheck validation outcomes between Ajv and Zod
+  generate    Auto-generate valid and boundary-testing cases from a schema
+  diff        Compare validator agreement across two schema versions (regression gate)
 
 Options:
-  --target <name>                 Target validator name (check)
-  --unsupported <keywords>        Comma-separated keyword names (check)
+  --target <name>                   Target validator name (check)
+  --unsupported <keywords>          Comma-separated keyword names (check)
   --format <text|json|junit|github> Output format (default: text)
-  --strict                        In batch compare, error if a schema lacks a cases file
-  --help, -h                      Show this help
+  --generate                        Auto-generate test cases if no cases file is provided
+  --strict                          In batch compare, error if a schema lacks a cases file
+  --out <file>                      Output file for generate command
+  --count <n>                       Number of cases to generate (default: 25)
+  --watch, -w                       Watch files for changes and re-run automatically
+  --help, -h                        Show this help
 
 Exit codes: 0 success/no findings, 1 warnings or mismatches, 2 execution error.
 `;
@@ -32,19 +47,36 @@ function escapeXml(unsafe) {
 function parseArgs(args) {
     if (args.length === 0 || args.includes("--help") || args.includes("-h")) return { help: true };
     const command = args[0];
-    if (!["check", "compare"].includes(command)) throw new Error(`Unknown command: ${command}`);
+    if (!["check", "compare", "generate", "diff"].includes(command)) {
+        throw new Error(`Unknown command: ${command}`);
+    }
     const positional = [];
-    const options = { format: "text", target: "", unsupportedKeywords: [], strict: false };
+    const options = {
+        format: "text",
+        target: "",
+        unsupportedKeywords: [],
+        strict: false,
+        generate: false,
+        outFile: "",
+        count: 25,
+        watch: false
+    };
     for (let i = 1; i < args.length; i++) {
         const arg = args[i];
-        if (["--format", "--target", "--unsupported"].includes(arg)) {
+        if (["--format", "--target", "--unsupported", "--out", "--count"].includes(arg)) {
             const value = args[++i];
             if (!value || value.startsWith("--")) throw new Error(`Missing value for ${arg}`);
             if (arg === "--format") options.format = value;
             if (arg === "--target") options.target = value;
             if (arg === "--unsupported") options.unsupportedKeywords.push(...value.split(",").map((v) => v.trim()).filter(Boolean));
+            if (arg === "--out") options.outFile = value;
+            if (arg === "--count") options.count = parseInt(value, 10);
         } else if (arg === "--strict") {
             options.strict = true;
+        } else if (arg === "--generate") {
+            options.generate = true;
+        } else if (arg === "--watch" || arg === "-w") {
+            options.watch = true;
         } else if (arg.startsWith("-")) {
             throw new Error(`Unknown option: ${arg}`);
         } else {
@@ -58,6 +90,12 @@ function parseArgs(args) {
         if (positional.length !== 1) throw new Error("check requires exactly one file or directory.");
         if (!options.target.trim()) throw new Error("check requires --target <name>.");
         if (!options.unsupportedKeywords.length) throw new Error("check requires --unsupported <keywords>.");
+    } else if (command === "generate") {
+        if (positional.length !== 1) throw new Error("generate requires a schema file.");
+    } else if (command === "diff") {
+        if (positional.length < 2 || positional.length > 3) {
+            throw new Error("diff requires <old-schema.json> and <new-schema.json> and an optional [cases.json].");
+        }
     } else {
         if (positional.length < 1 || positional.length > 2) {
             throw new Error("compare requires a schema file (or directory) and an optional cases file.");
@@ -97,10 +135,11 @@ async function findSchemas(path) {
     return files;
 }
 
-async function findComparePairs(targetPath, explicitCasesPath) {
+async function findComparePairs(targetPath, explicitCasesPath, allowGenerate = false) {
     const info = await stat(targetPath);
     if (info.isFile()) {
         let casesPath = explicitCasesPath;
+        let generated = false;
         if (!casesPath) {
             const dir = dirname(targetPath);
             const base = basename(targetPath, extname(targetPath)).replace(/\.schema$/, "");
@@ -113,15 +152,17 @@ async function findComparePairs(targetPath, explicitCasesPath) {
                 try {
                     const s2 = await stat(candidate2);
                     if (s2.isFile()) casesPath = candidate2;
-                } catch {
-                    // none found
-                }
+                } catch {}
             }
         }
         if (!casesPath) {
+            if (allowGenerate) {
+                generated = true;
+                return [{ schemaPath: targetPath, casesPath: null, generated: true }];
+            }
             throw new Error(`No cases file provided or automatically found for ${targetPath}`);
         }
-        return [{ schemaPath: targetPath, casesPath }];
+        return [{ schemaPath: targetPath, casesPath, generated: false }];
     }
 
     if (!info.isDirectory()) throw new Error(`Not a file or directory: ${targetPath}`);
@@ -139,11 +180,15 @@ async function findComparePairs(targetPath, explicitCasesPath) {
         try {
             const cs = await stat(candidate);
             if (cs.isFile()) {
-                pairs.push({ schemaPath: full, casesPath: candidate });
+                pairs.push({ schemaPath: full, casesPath: candidate, generated: false });
                 continue;
             }
         } catch {}
-        unpaired.push(full);
+        if (allowGenerate) {
+            pairs.push({ schemaPath: full, casesPath: null, generated: true });
+        } else {
+            unpaired.push(full);
+        }
     }
     return { pairs, unpaired };
 }
@@ -285,7 +330,7 @@ async function runCompare(options) {
 
     let pairsResult;
     try {
-        pairsResult = await findComparePairs(targetPath, explicitCasesPath);
+        pairsResult = await findComparePairs(targetPath, explicitCasesPath, options.generate);
     } catch (error) {
         console.error(`Error: ${error.message}`);
         return 2;
@@ -312,19 +357,23 @@ async function runCompare(options) {
 
     for (const pair of pairs) {
         const schemaRel = relative(process.cwd(), pair.schemaPath);
-        const casesRel = relative(process.cwd(), pair.casesPath);
+        const casesRel = pair.casesPath ? relative(process.cwd(), pair.casesPath) : "(auto-generated cases)";
         let schema, cases;
         try {
             schema = await readJson(pair.schemaPath);
-            cases = await readJson(pair.casesPath);
+            if (pair.casesPath) {
+                cases = await readJson(pair.casesPath);
+            } else {
+                cases = generateCases(schema, { maxCases: options.count });
+            }
         } catch (error) {
-            console.error(`Error reading ${pair.schemaPath} or ${pair.casesPath}: ${error.message}`);
+            console.error(`Error reading ${pair.schemaPath}: ${error.message}`);
             hasExecutionError = true;
             continue;
         }
 
         if (!Array.isArray(cases) || cases.length === 0) {
-            console.error(`Error: Cases file ${casesRel} must contain a non-empty JSON array.`);
+            console.error(`Error: Cases for ${schemaRel} must contain a non-empty array.`);
             hasExecutionError = true;
             continue;
         }
@@ -404,6 +453,169 @@ async function runCompare(options) {
     return hasMismatches ? 1 : 0;
 }
 
+async function runGenerate(options) {
+    const schemaPath = resolve(options.positional[0]);
+    let schema;
+    try {
+        schema = await readJson(schemaPath);
+    } catch (error) {
+        console.error(`Error: ${error.message}`);
+        return 2;
+    }
+
+    const cases = generateCases(schema, { maxCases: options.count });
+    const formatted = JSON.stringify(cases, null, 2);
+
+    if (options.outFile) {
+        const outPath = resolve(options.outFile);
+        await writeFile(outPath, formatted + "\n", "utf8");
+        console.log(`Generated ${cases.length} test cases written to ${relative(process.cwd(), outPath)}`);
+    } else {
+        console.log(formatted);
+    }
+    return 0;
+}
+
+function formatJunitDiff(oldRel, newRel, diff) {
+    const totalTests = diff.totalInputs || 1;
+    const failures = diff.regressionCount;
+    let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
+    xml += `<testsuites name="schema-crosscheck-diff" tests="${totalTests}" failures="${failures}" errors="${diff.diffSucceeded ? 0 : 1}">\n`;
+    xml += `  <testsuite name="${escapeXml(newRel)}" tests="${totalTests}" failures="${failures}">\n`;
+    for (const reg of diff.regressions) {
+        xml += `    <testcase classname="${escapeXml(newRel)}" name="${escapeXml(reg.name)}">\n`;
+        xml += `      <failure message="Regression: ${escapeXml(reg.category)}" type="ValidationRegression">\n`;
+        xml += `Old: agrees=${reg.old?.agrees} (Ajv=${reg.old?.ajv}, Zod=${reg.old?.zod})\n`;
+        xml += `New: agrees=${reg.new.agrees} (Ajv=${reg.new.ajv}, Zod=${reg.new.zod})\n`;
+        xml += `Explanation: ${escapeXml(reg.explanation)}\n`;
+        xml += `Input: ${escapeXml(JSON.stringify(reg.input))}\n`;
+        xml += `      </failure>\n`;
+        xml += `    </testcase>\n`;
+    }
+    if (failures === 0) {
+        xml += `    <testcase classname="${escapeXml(newRel)}" name="no-regressions" />\n`;
+    }
+    xml += `  </testsuite>\n</testsuites>`;
+    return xml;
+}
+
+function formatGithubDiff(oldRel, newRel, diff) {
+    const lines = [];
+    for (const reg of diff.regressions) {
+        lines.push(`::error file=${newRel},title=Validator Regression [${reg.category}]::${reg.name}: Old schema agreed, but new schema diverged (Ajv=${reg.new.ajv ? "accept" : "reject"} vs Zod=${reg.new.zod ? "accept" : "reject"}). ${reg.explanation}`);
+    }
+    for (const res of diff.resolutions) {
+        lines.push(`::notice file=${newRel},title=Discrepancy Resolved::${res.name}: Previously diverged, now agrees across validators.`);
+    }
+    lines.push(`Diff comparison complete: ${diff.regressionCount} regression(s), ${diff.resolutionCount} resolution(s), ${diff.stableAgreementCount} stable agreement(s).`);
+    return lines.join("\n");
+}
+
+async function runDiff(options) {
+    const oldPath = resolve(options.positional[0]);
+    const newPath = resolve(options.positional[1]);
+    const casesPath = options.positional[2] ? resolve(options.positional[2]) : null;
+
+    let oldSchema, newSchema, cases = null;
+    try {
+        oldSchema = await readJson(oldPath);
+        newSchema = await readJson(newPath);
+        if (casesPath) cases = await readJson(casesPath);
+    } catch (error) {
+        console.error(`Error: ${error.message}`);
+        return 2;
+    }
+
+    const diff = diffSchemas(oldSchema, newSchema, cases);
+    if (!diff.diffSucceeded) {
+        console.error(`Diff failed: ${diff.error?.message}`);
+        return 2;
+    }
+
+    const oldRel = relative(process.cwd(), oldPath);
+    const newRel = relative(process.cwd(), newPath);
+
+    if (options.format === "json") {
+        console.log(JSON.stringify(diff, null, 2));
+    } else if (options.format === "junit") {
+        console.log(formatJunitDiff(oldRel, newRel, diff));
+    } else if (options.format === "github") {
+        console.log(formatGithubDiff(oldRel, newRel, diff));
+    } else {
+        console.log(`Schema Diff: ${oldRel} -> ${newRel}`);
+        if (diff.structuralDiff.length > 0) {
+            console.log("\nStructural Changes:");
+            for (const d of diff.structuralDiff) console.log(`  * ${d}`);
+        } else {
+            console.log("\nNo top-level structural changes detected.");
+        }
+
+        console.log(`\nTested ${diff.totalInputs} input cases:`);
+        console.log(`  * Regressions (New Disagreements): ${diff.regressionCount}`);
+        console.log(`  * Resolutions (Fixed Disagreements): ${diff.resolutionCount}`);
+        console.log(`  * Persistent Disagreements:        ${diff.persistentMismatchCount}`);
+        console.log(`  * Behavior Changes (Both Agreed):  ${diff.behaviorChangeCount}`);
+        console.log(`  * Stable Agreements:               ${diff.stableAgreementCount}`);
+
+        if (diff.regressions.length > 0) {
+            console.log("\n🚨 REGRESSIONS (Validator Disagreements Introduced):");
+            for (const reg of diff.regressions) {
+                console.log(`\n  ${reg.name} [${reg.category}]`);
+                console.log(`    Input: ${JSON.stringify(reg.input)}`);
+                console.log(`    Old: Ajv=${reg.old?.ajv} Zod=${reg.old?.zod} (agrees: ${reg.old?.agrees})`);
+                console.log(`    New: Ajv=${reg.new.ajv} Zod=${reg.new.zod} (agrees: ${reg.new.agrees})`);
+                console.log(`    Diagnosis: ${reg.explanation}`);
+            }
+        }
+
+        if (diff.resolutions.length > 0) {
+            console.log("\n✅ RESOLUTIONS (Disagreements Fixed):");
+            for (const res of diff.resolutions) {
+                console.log(`  * ${res.name}: Old disagreed, now both ${res.new.ajv ? "accept" : "reject"}`);
+            }
+        }
+    }
+
+    return diff.hasRegressions ? 1 : 0;
+}
+
+async function executeCommand(options) {
+    if (options.command === "check") return await runCheck(options);
+    if (options.command === "compare") return await runCompare(options);
+    if (options.command === "generate") return await runGenerate(options);
+    if (options.command === "diff") return await runDiff(options);
+    return 0;
+}
+
+function startWatcher(options, watchTargets) {
+    console.log(`\n[watch] Watching ${watchTargets.length} target(s) for changes... Press Ctrl+C to stop.`);
+    let debounceTimer = null;
+    let isRunning = false;
+
+    for (const target of watchTargets) {
+        try {
+            watch(target, { recursive: true }, (eventType, filename) => {
+                if (filename && (filename.startsWith(".") || filename.includes("node_modules"))) return;
+                if (debounceTimer) clearTimeout(debounceTimer);
+                debounceTimer = setTimeout(async () => {
+                    if (isRunning) return;
+                    isRunning = true;
+                    console.log(`\n[watch] Detected change in ${filename || target}. Re-running...`);
+                    try {
+                        await executeCommand(options);
+                    } catch (e) {
+                        console.error(`[watch] Error: ${e.message}`);
+                    } finally {
+                        isRunning = false;
+                    }
+                }, 150);
+            });
+        } catch (e) {
+            // Some platforms or file types may not support recursive watching
+        }
+    }
+}
+
 async function main() {
     let options;
     try {
@@ -418,7 +630,13 @@ async function main() {
         return;
     }
     try {
-        process.exitCode = options.command === "check" ? await runCheck(options) : await runCompare(options);
+        const exitCode = await executeCommand(options);
+        process.exitCode = exitCode;
+
+        if (options.watch) {
+            const targets = options.positional.map((p) => resolve(p));
+            startWatcher(options, targets);
+        }
     } catch (error) {
         console.error(`Error: ${error.message}`);
         process.exitCode = 2;
